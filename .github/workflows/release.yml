@@ -70,6 +70,23 @@ jobs:
           binary=target/release/mobarust
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
           "$binary" --version
+      - name: Package portable Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "target/portable/MobaRust"
+          New-Item -ItemType Directory -Force -Path "$dir/helpers" | Out-Null
+          Copy-Item target/release/mobarust.exe "$dir/MobaRust.exe"
+          Copy-Item apps/desktop/src-tauri/helpers/mobarust-vnc-helper.exe "$dir/helpers/"
+          Copy-Item LICENSE, NOTICE "$dir/"
+          Compress-Archive -Path $dir -DestinationPath target/portable/MobaRust-portable-windows-x64.zip
+          (Get-FileHash target/portable/MobaRust-portable-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  MobaRust-portable-windows-x64.zip" | Out-File -Encoding ascii target/portable/MobaRust-portable-windows-x64.zip.sha256
+      - uses: actions/upload-artifact@v6
+        if: runner.os == 'Windows'
+        with:
+          name: portable-windows-x64
+          path: target/portable/MobaRust-portable-windows-x64.zip*
+          if-no-files-found: error
       - name: Collect installers and checksums
         run: node tools/release-assets.mjs collect ${{ matrix.platform }}
       - uses: actions/upload-artifact@v6
