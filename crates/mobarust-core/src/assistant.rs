@@ -20,11 +20,16 @@ pub const MAX_ASSISTANT_CONTEXT_BYTES: usize = 32 * 1024;
 /// Largest single operator message.
 pub const MAX_ASSISTANT_MESSAGE_BYTES: usize = 16 * 1024;
 /// Largest conversation sent in one request, including earlier turns.
-pub const MAX_ASSISTANT_CONVERSATION_BYTES: usize = 192 * 1024;
+pub const MAX_ASSISTANT_CONVERSATION_BYTES: usize = 512 * 1024;
 /// Largest number of earlier turns kept in one request.
-pub const MAX_ASSISTANT_TURNS: usize = 40;
+pub const MAX_ASSISTANT_TURNS: usize = 80;
 /// Largest proposed command the renderer may type into a terminal.
 pub const MAX_ASSISTANT_COMMAND_BYTES: usize = 4096;
+
+/// Most operator rules kept for one conversation.
+pub const MAX_ASSISTANT_RULES: usize = 20;
+/// Longest single operator rule.
+pub const MAX_ASSISTANT_RULE_BYTES: usize = 300;
 
 const MASK: &str = "[masked]";
 
@@ -55,6 +60,15 @@ pub struct AssistantSettings {
     /// When false the panel only copies or inserts commands without Enter.
     #[serde(default)]
     pub allow_run: bool,
+    /// Most commands one agent run may send before it stops.
+    #[serde(default = "default_agent_max_steps")]
+    pub agent_max_steps: u32,
+    /// How long the agent waits for one command to finish.
+    #[serde(default = "default_command_timeout_seconds")]
+    pub command_timeout_seconds: u32,
+    /// Ask before an agent runs a command with a destructive label.
+    #[serde(default = "default_true")]
+    pub pause_on_risky: bool,
 }
 
 impl Default for AssistantSettings {
@@ -65,12 +79,27 @@ impl Default for AssistantSettings {
             model: String::new(),
             context_lines: default_context_lines(),
             allow_run: false,
+            agent_max_steps: default_agent_max_steps(),
+            command_timeout_seconds: default_command_timeout_seconds(),
+            pause_on_risky: true,
         }
     }
 }
 
 fn default_context_lines() -> u32 {
     200
+}
+
+fn default_agent_max_steps() -> u32 {
+    25
+}
+
+fn default_command_timeout_seconds() -> u32 {
+    300
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -81,6 +110,10 @@ pub enum AssistantSettingsError {
     InvalidModel,
     #[error("assistant base URL must start with https://, or http:// for a loopback address")]
     InvalidBaseUrl,
+    #[error("agent step limit must be between 1 and 200")]
+    InvalidAgentSteps,
+    #[error("command timeout must be between 10 and 3600 seconds")]
+    InvalidCommandTimeout,
 }
 
 impl AssistantSettings {
@@ -93,6 +126,12 @@ impl AssistantSettings {
         }
         if !self.base_url.is_empty() && !base_url_allowed(&self.base_url) {
             return Err(AssistantSettingsError::InvalidBaseUrl);
+        }
+        if !(1..=200).contains(&self.agent_max_steps) {
+            return Err(AssistantSettingsError::InvalidAgentSteps);
+        }
+        if !(10..=3600).contains(&self.command_timeout_seconds) {
+            return Err(AssistantSettingsError::InvalidCommandTimeout);
         }
         Ok(())
     }
@@ -538,6 +577,327 @@ fn command_risk(command: &str) -> Option<&'static str> {
     None
 }
 
+/// What a plain-language operator rule can enforce mechanically. The rule
+/// text itself is also given to the model; these checks catch commands that
+/// name a protected path or a forbidden program even if the model ignores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleChecks {
+    pub protected_paths: Vec<String>,
+    pub blocked_programs: Vec<String>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RuleError {
+    #[error("at most 20 rules can be active")]
+    TooMany,
+    #[error("a rule must be 1 to 300 printable characters")]
+    InvalidRule,
+}
+
+pub fn validate_rules(rules: &[String]) -> Result<(), RuleError> {
+    if rules.len() > MAX_ASSISTANT_RULES {
+        return Err(RuleError::TooMany);
+    }
+    for rule in rules {
+        if rule.trim().is_empty()
+            || rule.len() > MAX_ASSISTANT_RULE_BYTES
+            || rule.chars().any(char::is_control)
+        {
+            return Err(RuleError::InvalidRule);
+        }
+    }
+    Ok(())
+}
+
+/// Derive mechanical checks from one rule: absolute or home paths it names,
+/// the phrases "root folder" and "root directory" as `/root`, and programs
+/// written in quotes or backticks.
+pub fn rule_checks(rule: &str) -> RuleChecks {
+    let mut protected_paths = Vec::new();
+    let mut blocked_programs = Vec::new();
+    let lower = rule.to_ascii_lowercase();
+    if [
+        "root folder",
+        "root directory",
+        "root dir",
+        "root home",
+        "/root",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+    {
+        protected_paths.push("/root".to_owned());
+    }
+    for raw in rule.split_whitespace() {
+        let token = raw.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '`' | ',' | '.' | ';' | ':' | '(' | ')' | '!' | '?'
+            )
+        });
+        if (token.starts_with('/') || token.starts_with("~/") || token == "~") && token.len() <= 200
+        {
+            let path = if token.len() > 1 {
+                token.trim_end_matches('/')
+            } else {
+                token
+            };
+            if !protected_paths.iter().any(|existing| existing == path) {
+                protected_paths.push(path.to_owned());
+            }
+        }
+    }
+    for word in quoted_spans(rule) {
+        let program = word.split_whitespace().next().unwrap_or_default();
+        if !program.is_empty()
+            && !program.starts_with('/')
+            && !program.starts_with('~')
+            && program.len() <= 64
+            && program
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            && !blocked_programs.iter().any(|existing| existing == program)
+        {
+            blocked_programs.push(program.to_owned());
+        }
+    }
+    RuleChecks {
+        protected_paths,
+        blocked_programs,
+    }
+}
+
+/// Text inside quotes or backticks, in order. A quote only opens after a
+/// non-letter and only closes before one, so "don't" is not a quote.
+fn quoted_spans(text: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let (position, ch) = chars[index];
+        let opens =
+            matches!(ch, '"' | '\'' | '`') && (index == 0 || !chars[index - 1].1.is_alphanumeric());
+        let close = opens
+            .then(|| {
+                (index + 1..chars.len()).find(|&next| {
+                    chars[next].1 == ch
+                        && chars
+                            .get(next + 1)
+                            .is_none_or(|(_, after)| !after.is_alphanumeric())
+                })
+            })
+            .flatten();
+        if let Some(close) = close {
+            spans.push(&text[position + ch.len_utf8()..chars[close].0]);
+            index = close + 1;
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "tree",
+    "readlink",
+    "realpath",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "diff",
+    "cmp",
+    "getfacl",
+    "lsattr",
+    "test",
+    "[",
+    "echo",
+    "printf",
+    "awk",
+    "column",
+    "sort",
+    "uniq",
+    "cut",
+    "basename",
+    "dirname",
+    "namei",
+    "zcat",
+    "strings",
+];
+
+/// Return the first rule a command breaks, with a short reason. A command
+/// may read a protected path with an ordinary read-only program; any other
+/// program, a redirect into it, or a find that deletes or executes is refused.
+pub fn check_rules(command: &str, rules: &[String]) -> Option<String> {
+    let segments = command_segments(command);
+    for rule in rules {
+        let checks = rule_checks(rule);
+        for segment in &segments {
+            let program = segment.program();
+            if let Some(blocked) = checks
+                .blocked_programs
+                .iter()
+                .find(|blocked| program.as_deref() == Some(blocked.as_str()))
+            {
+                return Some(format!("“{rule}” blocks {blocked}"));
+            }
+            for path in &checks.protected_paths {
+                let touches = segment.words.iter().any(|word| path_matches(word, path));
+                let writes = segment
+                    .redirect_targets
+                    .iter()
+                    .any(|word| path_matches(word, path));
+                if writes || touches && !segment.read_only() {
+                    return Some(format!("“{rule}” protects {path}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn path_matches(word: &str, path: &str) -> bool {
+    let word = word.trim_matches(|ch| matches!(ch, '"' | '\''));
+    let word = word.split_once('=').map_or(
+        word,
+        |(key, value)| if key.starts_with('-') { value } else { word },
+    );
+    if path == "/" {
+        return word == "/" || word == "/*";
+    }
+    word == path
+        || word
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/') || rest == "*")
+}
+
+#[derive(Debug, Default)]
+struct Segment {
+    words: Vec<String>,
+    redirect_targets: Vec<String>,
+}
+
+impl Segment {
+    fn program(&self) -> Option<String> {
+        let mut words = self
+            .words
+            .iter()
+            .map(|word| word.trim_matches(|ch| matches!(ch, '"' | '\'')));
+        loop {
+            let word = words.next()?;
+            if matches!(
+                word,
+                "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command"
+            ) || word.contains('=') && !word.starts_with('-')
+                || word.starts_with('-')
+            {
+                continue;
+            }
+            return Some(word.rsplit('/').next().unwrap_or(word).to_owned());
+        }
+    }
+
+    fn read_only(&self) -> bool {
+        let Some(program) = self.program() else {
+            return true;
+        };
+        if program == "find" {
+            return !self.words.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fprint"
+                        | "-fprintf"
+                        | "-fls"
+                )
+            });
+        }
+        if program == "sed" || program == "awk" {
+            return !self.words.iter().any(|word| {
+                word == "-i" || word.starts_with("-i") || word.starts_with("--in-place")
+            });
+        }
+        READ_ONLY_PROGRAMS.contains(&program.as_str())
+    }
+}
+
+/// Split on ; && || | and newlines outside quotes, and note redirect targets.
+fn command_segments(command: &str) -> Vec<Segment> {
+    let mut segments = vec![Segment::default()];
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut redirect_next = false;
+    let mut chars = command.chars().peekable();
+    let push_word = |segments: &mut Vec<Segment>, word: &mut String, redirect_next: &mut bool| {
+        if word.is_empty() {
+            return;
+        }
+        let current = segments.last_mut().expect("segment");
+        if *redirect_next {
+            current.redirect_targets.push(word.clone());
+            *redirect_next = false;
+        }
+        current.words.push(std::mem::take(word));
+    };
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => {
+                quote = None;
+                word.push(ch);
+            }
+            (Some(_), _) => word.push(ch),
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                word.push(ch);
+            }
+            (None, ' ' | '\t') => push_word(&mut segments, &mut word, &mut redirect_next),
+            (None, ';' | '|' | '&' | '\n' | '(' | ')' | '`') => {
+                push_word(&mut segments, &mut word, &mut redirect_next);
+                if ch == '&' && chars.peek() == Some(&'>') {
+                    continue;
+                }
+                segments.push(Segment::default());
+            }
+            (None, '>') => {
+                push_word(&mut segments, &mut word, &mut redirect_next);
+                while chars.peek() == Some(&'>') || chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                redirect_next = true;
+            }
+            (None, '<') => push_word(&mut segments, &mut word, &mut redirect_next),
+            (None, '$') if chars.peek() == Some(&'(') => {
+                push_word(&mut segments, &mut word, &mut redirect_next);
+                chars.next();
+                segments.push(Segment::default());
+            }
+            _ => word.push(ch),
+        }
+    }
+    push_word(&mut segments, &mut word, &mut redirect_next);
+    segments.retain(|segment| !segment.words.is_empty());
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +1096,81 @@ mod tests {
         ] {
             assert_eq!(review_command(command).unwrap().risk, None, "{command}");
         }
+    }
+
+    fn rules(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn rule_checks_read_paths_and_programs() {
+        let checks = rule_checks("Please do not touch anything in the root folder");
+        assert_eq!(checks.protected_paths, vec!["/root"]);
+        let checks = rule_checks(
+            "Never change /etc/nginx/ or ~/.ssh, and don't run `reboot` or \"docker system prune\".",
+        );
+        assert_eq!(checks.protected_paths, vec!["/etc/nginx", "~/.ssh"]);
+        assert_eq!(checks.blocked_programs, vec!["reboot", "docker"]);
+        assert!(rule_checks("be careful").protected_paths.is_empty());
+    }
+
+    #[test]
+    fn protected_paths_allow_reading_but_block_changes() {
+        let rules = rules(&["do not touch anything in the root folder"]);
+        assert_eq!(check_rules("ls -la /root", &rules), None);
+        assert_eq!(check_rules("cat /root/notes.txt | grep x", &rules), None);
+        assert_eq!(check_rules("find /root -name '*.log'", &rules), None);
+        assert!(check_rules("rm -rf /root/tmp", &rules).is_some());
+        assert!(check_rules("sudo cp app.conf /root/", &rules).is_some());
+        assert!(check_rules("echo hi > /root/x", &rules).is_some());
+        assert!(check_rules("echo hi >>/root/x", &rules).is_some());
+        assert!(check_rules("find /root -name '*.log' -delete", &rules).is_some());
+        assert!(check_rules("sed -i 's/a/b/' /root/file", &rules).is_some());
+        assert!(check_rules("ls /tmp && chown nobody /root/a", &rules).is_some());
+        assert_eq!(check_rules("rm -rf /rootfs/tmp", &rules), None);
+        assert_eq!(check_rules("apt-get install -y nginx", &rules), None);
+    }
+
+    #[test]
+    fn blocked_programs_match_after_sudo_and_paths() {
+        let rules = rules(&["don't run `reboot` or 'shutdown'"]);
+        assert!(check_rules("sudo reboot", &rules).is_some());
+        assert!(check_rules("uptime; /sbin/shutdown -h now", &rules).is_some());
+        assert_eq!(check_rules("echo reboot later", &rules), None);
+    }
+
+    #[test]
+    fn rules_are_validated() {
+        assert!(validate_rules(&rules(&["ok"])).is_ok());
+        assert_eq!(validate_rules(&rules(&[" "])), Err(RuleError::InvalidRule));
+        assert_eq!(
+            validate_rules(&vec!["x".to_owned(); 21]),
+            Err(RuleError::TooMany)
+        );
+        assert_eq!(
+            validate_rules(&["a\nb".to_owned()]),
+            Err(RuleError::InvalidRule)
+        );
+    }
+
+    #[test]
+    fn agent_settings_are_bounded() {
+        let settings = AssistantSettings {
+            agent_max_steps: 0,
+            ..AssistantSettings::default()
+        };
+        assert_eq!(
+            settings.validate(),
+            Err(AssistantSettingsError::InvalidAgentSteps)
+        );
+        let settings = AssistantSettings {
+            command_timeout_seconds: 5,
+            ..AssistantSettings::default()
+        };
+        assert_eq!(
+            settings.validate(),
+            Err(AssistantSettingsError::InvalidCommandTimeout)
+        );
+        assert!(AssistantSettings::default().pause_on_risky);
     }
 }

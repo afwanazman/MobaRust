@@ -14,8 +14,9 @@ pub mod transfer;
 pub use assistant::{
     ASSISTANT_API_KEY_CREDENTIAL, AssistantProvider, AssistantSettings, AssistantSettingsError,
     CommandReview, CommandReviewError, MAX_ASSISTANT_COMMAND_BYTES, MAX_ASSISTANT_CONTEXT_BYTES,
-    MAX_ASSISTANT_CONVERSATION_BYTES, MAX_ASSISTANT_MESSAGE_BYTES, MAX_ASSISTANT_TURNS, MaskedText,
-    mask_secrets, review_command,
+    MAX_ASSISTANT_CONVERSATION_BYTES, MAX_ASSISTANT_MESSAGE_BYTES, MAX_ASSISTANT_RULE_BYTES,
+    MAX_ASSISTANT_RULES, MAX_ASSISTANT_TURNS, MaskedText, RuleChecks, RuleError, check_rules,
+    mask_secrets, review_command, rule_checks, validate_rules,
 };
 pub use audit::{AuditEvent, AuditEventKind};
 pub use lifecycle::{ConnectionEvent, ConnectionLifecycle, ConnectionState, TransitionError};
