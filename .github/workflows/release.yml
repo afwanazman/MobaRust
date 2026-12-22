@@ -80,7 +80,12 @@ jobs:
           Copy-Item apps/desktop/src-tauri/helpers/mobarust-vnc-helper.exe "$dir/helpers/"
           Copy-Item LICENSE, NOTICE "$dir/"
           Compress-Archive -Path $dir -DestinationPath target/portable/MobaRust-portable-windows-x64.zip
-          (Get-FileHash target/portable/MobaRust-portable-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  MobaRust-portable-windows-x64.zip" | Out-File -Encoding ascii target/portable/MobaRust-portable-windows-x64.zip.sha256
+          $hash = (Get-FileHash target/portable/MobaRust-portable-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  MobaRust-portable-windows-x64.zip" | Out-File -Encoding ascii target/portable/MobaRust-portable-windows-x64.zip.sha256
+          $exe = (Get-FileHash "$dir/MobaRust.exe" -Algorithm SHA256).Hash.ToLower()
+          Write-Output "::notice title=Portable zip SHA-256::$hash"
+          Write-Output "::notice title=MobaRust.exe SHA-256::$exe"
+          "Portable zip SHA-256: ``$hash``  `nMobaRust.exe SHA-256: ``$exe``" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v6
         if: runner.os == 'Windows'
         with:
