@@ -26,7 +26,7 @@ import { createTerminalHttpLinkProvider } from "./terminal-links";
 import { shouldConfirmTerminalPaste } from "./terminal-paste";
 import { approveTerminalPaste, listenTerminalInput, prepareTerminalPaste, settleTerminalWrites, TerminalInputQueue } from "./terminal-input";
 import { sanitizeTerminalTitle } from "./terminal-title";
-import { terminalBufferText } from "./terminal-output";
+import { terminalBufferTail, terminalBufferText } from "./terminal-output";
 import { terminalFontSizeAfterZoom } from "./terminal-zoom";
 import { focusConnectedTerminal } from "./terminal-focus";
 import { formatShortcut, matchesShortcut, usesMacShortcuts, fixedShortcuts, matchesTerminalShortcut } from "./keyboard-shortcuts";
@@ -46,7 +46,8 @@ import desktopPackage from "../package.json";
 import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inFolder, normalizeFolder, pushClosed, readUiPref, resolveGroupName, runBounded, sshSessionIdsByFolder, writeUiPref, groupHue, parsePinnedGroups, parseRestoredTabs, SFTP_DOCK_DEFAULT, SFTP_DOCK_MAX, SFTP_DOCK_MIN, parseSessionAccents, sessionAccentOptions, type SessionAccent, preapproveStartup, startupPreapproved } from "./workspace-layout";
 import { MobaXtermImportDialog } from "./MobaXtermImportDialog";
 import { AssistantPanel } from "./AssistantPanel";
-import { assistantRunBlockedReason, defaultAssistantSettings, lastTerminalLines, type AssistantSettings } from "./assistant-context";
+import { assistantRunBlockedReason, defaultAssistantSettings, findCommandResult, lastTerminalLines, looksLikeInputPrompt, looksLikeSecretPrompt, markedCommand, type AssistantSettings } from "./assistant-context";
+import type { AgentCommandOutcome } from "./AssistantPanel";
 import { Modal } from "./Modal";
 import {
   preserveRemoteDesktopError,
@@ -2026,6 +2027,51 @@ function App() {
     if (!nativeId) throw new Error("terminal is not ready; input was not sent");
     await writeTerminalInput(workspaceId, nativeId, data);
     terminalInstancesRef.current.get(workspaceId)?.terminal.focus();
+  }, [writeTerminalInput]);
+
+  /** Agent mode needs a POSIX shell to report exit codes, so it drives SSH tabs only. */
+  const assistantAgentSupported = useCallback((workspaceId: string) => {
+    const tab = terminalTabsRef.current.find((item) => item.id === workspaceId);
+    if (!tab) return "Select a terminal tab first.";
+    if (tab.remoteProtocol !== "ssh") return "Agent mode works in SSH tabs. Use Suggest mode for this tab.";
+    return null;
+  }, []);
+
+  /**
+   * Type one agent command with a completion marker and watch the tab until
+   * the marker reports an exit code, the command needs a person, or time runs out.
+   */
+  const runAssistantCommandAndWait = useCallback(async (workspaceId: string, command: string, timeoutMs: number, signal: AbortSignal): Promise<AgentCommandOutcome> => {
+    const terminal = terminalInstancesRef.current.get(workspaceId)?.terminal;
+    const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
+    if (!terminal || !nativeId) throw new Error("terminal is not ready; input was not sent");
+    const generation = terminalGenerationsRef.current.get(workspaceId);
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(5)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    await writeTerminalInput(workspaceId, nativeId, `${markedCommand(command, nonce)}\r`);
+    const started = Date.now();
+    const read = () => findCommandResult(terminalBufferTail(terminal.buffer.active, 1500), nonce);
+    const tail = (output: string) => output.split("\n").slice(-400).join("\n");
+    for (;;) {
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      if (signal.aborted) return { status: "stopped", exitCode: null, output: tail(read().output) };
+      if (nativeTerminalIdsRef.current.get(workspaceId) !== nativeId || terminalGenerationsRef.current.get(workspaceId) !== generation || terminalInstancesRef.current.get(workspaceId)?.terminal !== terminal) {
+        return { status: "closed", exitCode: null, output: "" };
+      }
+      const buffer = terminal.buffer.active;
+      if (buffer.type === "alternate") return { status: "interactive", exitCode: null, output: "" };
+      const result = read();
+      if (result.done) return { status: "done", exitCode: result.exitCode, output: tail(result.output) };
+      const cursorLine = buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) ?? "";
+      if (Date.now() - started > 1500 && (looksLikeSecretPrompt(cursorLine) || looksLikeInputPrompt(cursorLine))) {
+        return { status: "input", exitCode: null, output: tail(result.output) };
+      }
+      if (Date.now() - started > timeoutMs) return { status: "timeout", exitCode: null, output: tail(result.output) };
+    }
+  }, [writeTerminalInput]);
+
+  const interruptAssistantCommand = useCallback(async (workspaceId: string) => {
+    const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
+    if (nativeId) await writeTerminalInput(workspaceId, nativeId, "\u0003");
   }, [writeTerminalInput]);
 
   const saveAssistantSettings = useCallback(async (assistant: AssistantSettings) => {
@@ -4919,6 +4965,9 @@ function App() {
                       onSaveSettings={saveAssistantSettings}
                       captureContext={captureAssistantContext}
                       runBlockedReason={assistantRunBlocked}
+                      agentSupported={assistantAgentSupported}
+                      onRunAndWait={runAssistantCommandAndWait}
+                      onInterrupt={interruptAssistantCommand}
                       onRun={(workspaceId, command) => writeAssistantInput(workspaceId, `${command}\r`)}
                       onInsert={writeAssistantInput}
                       onClose={() => setAssistantOpen(false)}

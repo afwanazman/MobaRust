@@ -12,9 +12,49 @@ installed on your servers.
    - **OpenAI-compatible:** paste an OpenAI key, or set the API address to a
      local server such as `http://localhost:11434/v1` (Ollama) and leave the
      key empty.
-3. Optionally set a model name and turn on **Allow running commands**.
+3. Optionally set a model name, the agent step limit and how long to wait
+   for each command.
 
 The key is stored in your system keychain and is never shown again.
+
+## Modes
+
+- **Suggest** (default): the assistant proposes commands as cards you copy,
+  insert, or run with one confirmation each.
+- **Agent** (SSH tabs): give it a goal, such as "install nginx and serve this
+  folder" or "fix the failed checks in this CSV". It explores first, then runs
+  one command at a time, reads the exit code and output, and continues until
+  it says DONE, asks you something, reaches the step limit (25 by default), or
+  you press **Stop**. Stop cancels the request and sends Ctrl+C to the tab.
+  Commands that delete, wipe, restart or change permissions still ask you
+  first unless you turn that off in settings.
+
+To report each command's exit code without anything installed on the server,
+agent mode appends `; printf '\n[mobarust:<id>:%s]\n' "$?"` to the command it
+types, so you will see that marker in the terminal and in shell history. It
+needs a POSIX shell such as bash or zsh.
+
+## Rules
+
+Type a rule in the chat, such as "please do not touch anything in the root
+folder" or "rule: never run 'reboot'", or add one in the Rules drawer. Rules
+last for the tab's conversation. Each rule is sent to the AI with every
+request, and it is also checked before every command:
+
+- Paths the rule names (and "root folder", read as `/root`) may be read with
+  ordinary read-only programs such as `ls`, `cat` and `grep`, but any other
+  command naming the path, or writing into it with `>`, is blocked.
+- Programs written in quotes or backticks are blocked.
+
+A blocked command is not run; the AI is told why and must find another way
+or ask you. The checks only see paths and programs written in the command, so
+a command that changes the current directory's files without naming it can
+still get through. The rule text sent to the AI covers that case.
+
+## Attach a file
+
+**Attach** adds a text file of up to 96 KiB, such as a CIS hardening CSV, to
+your next message. It is masked like terminal text before it is sent.
 
 ## Use
 

@@ -290,10 +290,22 @@ fn assistant_prepare_context(text: String) -> Result<mobarust_core::MaskedText, 
     assistant::prepare_context(&text).map_err(|error| error.to_string())
 }
 
-/// Validate a proposed command and label destructive patterns.
+/// Validate a proposed command, label destructive patterns and check it
+/// against the operator's rules for this conversation.
 #[tauri::command]
-fn assistant_review_command(command: String) -> Result<mobarust_core::CommandReview, String> {
-    assistant::review(&command)
+fn assistant_review_command(
+    command: String,
+    rules: Option<Vec<String>>,
+) -> Result<assistant::AssistantCommandReview, String> {
+    assistant::review(&command, rules.as_deref().unwrap_or_default())
+}
+
+/// Show which paths and programs a rule will block mechanically.
+#[tauri::command]
+fn assistant_rule_checks(rule: String) -> Result<mobarust_core::RuleChecks, String> {
+    mobarust_core::validate_rules(std::slice::from_ref(&rule))
+        .map_err(|error| error.to_string())?;
+    Ok(mobarust_core::rule_checks(&rule))
 }
 
 /// Report only whether a key is stored; the key itself never leaves Rust.
@@ -2692,6 +2704,7 @@ fn main() {
             assistant_cancel,
             assistant_prepare_context,
             assistant_review_command,
+            assistant_rule_checks,
             assistant_key_status,
             portable_vault_status,
             portable_vault_create,

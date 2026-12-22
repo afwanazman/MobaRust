@@ -40,6 +40,25 @@ no connection of its own to any server and installs nothing remotely.
   copied or declined, cleared with the conversation. It is never written to
   the audit file, which by design holds no commands.
 
+## Agent mode (added)
+
+The operator can switch the panel to agent mode for SSH tabs. The model then
+replies with one command in a `run` block per turn, or DONE or ASK. For each
+command the panel validates it, checks it against the operator's rules and
+the destructive-pattern labels, types it through the same `writeTerminalInput`
+path with a printf marker carrying a per-run nonce and `$?`, and watches the
+xterm buffer until the marker appears. The exit code and the masked output
+are sent back as the next turn. The loop stops on DONE or ASK, a step limit
+(1 to 200, default 25), a timeout (default 300 seconds), a password or yes/no
+prompt, a full-screen program, a tab change, or Stop, which also sends Ctrl+C.
+Destructive commands still need a confirmation unless the operator turns that
+off.
+
+Operator rules are plain text kept per tab. They are added to the system
+prompt, and `mobarust-core::check_rules` blocks commands that name a protected
+path with anything other than a read-only program, write into it, or run a
+quoted program. These checks see only what the command names.
+
 ## Consequences
 
 Operators can get help with what is on screen without installing an agent on

@@ -19,3 +19,20 @@ export function terminalBufferText(buffer: IBuffer): string {
   while (lines.at(-1) === "") lines.pop();
   return lines.length ? lines.join("\n") + "\n" : "";
 }
+
+/** The last `maxLines` logical lines of an xterm buffer, newest last. */
+export function terminalBufferTail(buffer: IBuffer, maxLines: number): string[] {
+  const lines: string[] = [];
+  let pending = "";
+  for (let index = buffer.length - 1; index >= 0 && lines.length < maxLines; index -= 1) {
+    const line = buffer.getLine(index);
+    if (!line) continue;
+    pending = line.translateToString(true) + pending;
+    if (!line.isWrapped) {
+      lines.push(pending);
+      pending = "";
+    }
+  }
+  if (pending) lines.push(pending);
+  return lines.reverse();
+}

@@ -12,6 +12,9 @@ export type AssistantSettings = {
   model: string;
   contextLines: number;
   allowRun: boolean;
+  agentMaxSteps: number;
+  commandTimeoutSeconds: number;
+  pauseOnRisky: boolean;
 };
 
 export const defaultAssistantSettings: AssistantSettings = {
@@ -20,6 +23,9 @@ export const defaultAssistantSettings: AssistantSettings = {
   model: "",
   contextLines: 200,
   allowRun: false,
+  agentMaxSteps: 25,
+  commandTimeoutSeconds: 300,
+  pauseOnRisky: true,
 };
 
 export const MAX_ASSISTANT_COMMANDS_PER_REPLY = 20;
@@ -113,4 +119,148 @@ export function looksLikeSecretPrompt(line: string): boolean {
 export function assistantRequestId(): string {
   const random = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return random.replace(/[^a-zA-Z0-9-]/gu, "").slice(0, 64) || `r-${Date.now()}`;
+}
+
+/* ---------- Plain-text rendering of model replies ---------- */
+
+export type InlineToken = { kind: "text" | "bold" | "code" | "em"; text: string };
+export type MarkdownBlock =
+  | { kind: "paragraph"; text: string }
+  | { kind: "heading"; text: string }
+  | { kind: "list"; ordered: boolean; items: string[] };
+
+/** Split prose into paragraphs, headings and lists. Output is data for React, never HTML. */
+export function markdownBlocks(text: string): MarkdownBlock[] {
+  const blocks: MarkdownBlock[] = [];
+  let paragraph: string[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  const flush = () => {
+    if (paragraph.length) blocks.push({ kind: "paragraph", text: paragraph.join("\n") });
+    paragraph = [];
+    if (list) blocks.push({ kind: "list", ...list });
+    list = null;
+  };
+  for (const line of text.split("\n")) {
+    const heading = /^#{1,6}\s+(.*)$/u.exec(line);
+    const bullet = /^\s*[-*+]\s+(.*)$/u.exec(line);
+    const numbered = /^\s*\d+[.)]\s+(.*)$/u.exec(line);
+    if (!line.trim()) { flush(); continue; }
+    if (heading) { flush(); blocks.push({ kind: "heading", text: heading[1] }); continue; }
+    if (bullet || numbered) {
+      const ordered = Boolean(numbered);
+      if (paragraph.length) { blocks.push({ kind: "paragraph", text: paragraph.join("\n") }); paragraph = []; }
+      if (!list || list.ordered !== ordered) { if (list) blocks.push({ kind: "list", ...list }); list = { ordered, items: [] }; }
+      list.items.push((bullet ?? numbered)![1]);
+      continue;
+    }
+    if (list) { blocks.push({ kind: "list", ...list }); list = null; }
+    paragraph.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+/** **bold**, __bold__, *em*, _em_ and `code`, left as text when unbalanced. */
+export function inlineTokens(text: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\s][^*\n]*\*|(?<![\w])_[^_\s][^_\n]*_(?![\w]))/gu;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) tokens.push({ kind: "text", text: text.slice(last, start) });
+    const raw = match[0];
+    if (raw.startsWith("`")) tokens.push({ kind: "code", text: raw.slice(1, -1) });
+    else if (raw.startsWith("**") || raw.startsWith("__")) tokens.push({ kind: "bold", text: raw.slice(2, -2) });
+    else tokens.push({ kind: "em", text: raw.slice(1, -1) });
+    last = start + raw.length;
+  }
+  if (last < text.length) tokens.push({ kind: "text", text: text.slice(last) });
+  return tokens;
+}
+
+/* ---------- Agent mode ---------- */
+
+export type AgentReply =
+  | { kind: "run"; text: string; command: string }
+  | { kind: "done" | "ask" | "text"; text: string };
+
+/** Find the one command an agent reply asks to run, or how it ended. */
+export function parseAgentReply(reply: string): AgentReply {
+  const run = /^```run[ \t]*\n([\s\S]*?)\n?^```[ \t]*$/mu.exec(reply);
+  const trimmed = reply.trim();
+  if (run) {
+    const command = run[1].trim();
+    const text = (reply.slice(0, run.index) + reply.slice(run.index + run[0].length)).trim();
+    return { kind: "run", text, command };
+  }
+  if (/^DONE:/iu.test(trimmed)) return { kind: "done", text: trimmed.replace(/^DONE:\s*/iu, "") };
+  if (/^ASK:/iu.test(trimmed)) return { kind: "ask", text: trimmed.replace(/^ASK:\s*/iu, "") };
+  return { kind: "text", text: trimmed };
+}
+
+/**
+ * Reasons a command cannot be wrapped with a completion marker. A trailing
+ * comment or background job would hide the marker, and the run would never
+ * report back.
+ */
+export function agentCommandProblem(command: string): string | null {
+  const unquoted = command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/gu, "''");
+  if (/(^|\s)#/u.test(unquoted)) return "it contains a comment";
+  if (/&\s*$/u.test(unquoted) && !/&&\s*$/u.test(unquoted)) return "it ends with a background job";
+  if (/[;|&]\s*$/u.test(unquoted)) return "it ends with an operator";
+  return null;
+}
+
+/** Append a printf that reports the exit code with a per-run nonce. */
+export function markedCommand(command: string, nonce: string): string {
+  return `${command.trim()}; printf '\\n[mobarust:%s:%s]\\n' ${nonce} "$?"`;
+}
+
+export type CommandResult = { done: boolean; exitCode: number | null; output: string };
+
+/**
+ * Look for the expanded marker in the newest terminal lines. The typed
+ * command line shows "%s:%s" rather than digits, so it never matches.
+ */
+export function findCommandResult(lines: readonly string[], nonce: string): CommandResult {
+  const marker = new RegExp(`\\[mobarust:${nonce}:(\\d{1,3})\\]`, "u");
+  let markerIndex = -1;
+  let exitCode: number | null = null;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const match = marker.exec(lines[index]);
+    if (match) { markerIndex = index; exitCode = Number(match[1]); break; }
+  }
+  let echoIndex = -1;
+  for (let index = (markerIndex < 0 ? lines.length : markerIndex) - 1; index >= 0; index -= 1) {
+    if (lines[index].includes(nonce) && lines[index].includes("[mobarust:%s:%s]")) { echoIndex = index; break; }
+  }
+  const end = markerIndex < 0 ? lines.length : markerIndex;
+  const output = lines.slice(echoIndex + 1, end).join("\n").replace(/\n+$/u, "");
+  return { done: markerIndex >= 0, exitCode, output };
+}
+
+export function looksLikeInputPrompt(line: string): boolean {
+  const text = line.trim();
+  return /\[(y\/n|yes\/no)\]\s*\??\s*:?\s*$/iu.test(text) || /\(y\/n\)\s*\??\s*:?\s*$/iu.test(text) || /press (enter|return|any key)/iu.test(text);
+}
+
+/** A chat message that sets a rule: "rule: ..." or a plain "do not / never ..." instruction. */
+export function ruleFromMessage(message: string): string | null {
+  const text = message.trim();
+  const explicit = /^(?:\/rule|rule)\s*:?\s+(.+)$/isu.exec(text);
+  if (explicit) return explicit[1].trim().slice(0, 300) || null;
+  if (/^(please\s+)?(do not|don't|never|avoid|stay out of)\b/iu.test(text) && text.length <= 300 && !text.includes("\n")) return text;
+  return null;
+}
+
+export type SendableTurn = { role: "user" | "assistant"; sendable: boolean };
+
+/** Keep the goal (first operator turn) and the newest turns, ending on the operator. */
+export function trimTurns<T extends SendableTurn>(turns: readonly T[], keep = 40): T[] {
+  const sendable = turns.filter((turn) => turn.sendable);
+  if (sendable.length <= keep) return sendable;
+  const first = sendable.find((turn) => turn.role === "user");
+  let tail = sendable.slice(sendable.length - (keep - 1));
+  while (tail.length && tail[0].role !== "user") tail = tail.slice(1);
+  return first && !tail.includes(first) ? [first, ...tail] : tail;
 }
