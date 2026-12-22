@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::assistant::{AssistantSettings, AssistantSettingsError};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
@@ -172,6 +174,8 @@ pub struct AppSettings {
     pub ssh: SshSettings,
     #[serde(default)]
     pub network: NetworkSettings,
+    #[serde(default)]
+    pub assistant: AssistantSettings,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -192,6 +196,8 @@ pub enum SettingsValidationError {
     InvalidShortcut,
     #[error("keyboard shortcuts must not collide")]
     DuplicateShortcut,
+    #[error(transparent)]
+    Assistant(#[from] AssistantSettingsError),
 }
 
 impl AppSettings {
@@ -214,6 +220,7 @@ impl AppSettings {
         if !(1..=128).contains(&self.network.scan_concurrency) {
             return Err(SettingsValidationError::InvalidScanConcurrency);
         }
+        self.assistant.validate()?;
         let shortcuts = [
             &self.keyboard.new_terminal,
             &self.keyboard.quick_connect,

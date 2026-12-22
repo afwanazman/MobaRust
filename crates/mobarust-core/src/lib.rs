@@ -1,6 +1,7 @@
 //! Protocol-neutral primitives shared by the MobaRust desktop shell and future
 //! SSH/SFTP adapters. Secrets intentionally never appear in these types.
 
+pub mod assistant;
 pub mod audit;
 pub mod lifecycle;
 pub mod r#macro;
@@ -10,6 +11,12 @@ pub mod snippet;
 pub mod terminal;
 pub mod transfer;
 
+pub use assistant::{
+    ASSISTANT_API_KEY_CREDENTIAL, AssistantProvider, AssistantSettings, AssistantSettingsError,
+    CommandReview, CommandReviewError, MAX_ASSISTANT_COMMAND_BYTES, MAX_ASSISTANT_CONTEXT_BYTES,
+    MAX_ASSISTANT_CONVERSATION_BYTES, MAX_ASSISTANT_MESSAGE_BYTES, MAX_ASSISTANT_TURNS, MaskedText,
+    mask_secrets, review_command,
+};
 pub use audit::{AuditEvent, AuditEventKind};
 pub use lifecycle::{ConnectionEvent, ConnectionLifecycle, ConnectionState, TransitionError};
 pub use r#macro::{
