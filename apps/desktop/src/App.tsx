@@ -45,6 +45,8 @@ import { dropHitsPanel, MAX_DROPPED_UPLOADS, normalizeDroppedUploadPaths } from 
 import desktopPackage from "../package.json";
 import { broadcastTargetLabels, clampSidebarWidth, clampSftpDockWidth, folderTree, inFolder, normalizeFolder, pushClosed, readUiPref, resolveGroupName, runBounded, sshSessionIdsByFolder, writeUiPref, groupHue, parsePinnedGroups, parseRestoredTabs, SFTP_DOCK_DEFAULT, SFTP_DOCK_MAX, SFTP_DOCK_MIN, parseSessionAccents, sessionAccentOptions, type SessionAccent, preapproveStartup, startupPreapproved } from "./workspace-layout";
 import { MobaXtermImportDialog } from "./MobaXtermImportDialog";
+import { AssistantPanel } from "./AssistantPanel";
+import { assistantRunBlockedReason, defaultAssistantSettings, lastTerminalLines, type AssistantSettings } from "./assistant-context";
 import { Modal } from "./Modal";
 import {
   preserveRemoteDesktopError,
@@ -73,6 +75,7 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   BookOpen,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -161,6 +164,7 @@ type AppSettings = {
     diagnosticTimeoutMs: number;
     scanConcurrency: number;
   };
+  assistant: AssistantSettings;
 };
 
 type PortableVaultStatus = {
@@ -193,6 +197,7 @@ const defaultSettings: AppSettings = {
   },
   ssh: { reconnectEnabled: true, reconnectAttempts: 3, connectTimeoutMs: 12000 },
   network: { diagnosticTimeoutMs: 1500, scanConcurrency: 32 },
+  assistant: defaultAssistantSettings,
 };
 
 type TerminalOutputEvent = {
@@ -1548,6 +1553,7 @@ function App() {
   const sftpDockRef = useRef<HTMLDivElement>(null);
   const [railOpen, setRailOpen] = useState(() => readUiPref("railOpen") === "1");
   const [focusMode, setFocusMode] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [closedTabs, setClosedTabs] = useState<ReopenSpec[]>([]);
   const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number; inTerminal?: boolean } | null>(null);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set(parsePinnedGroups(readUiPref("collapsedFolders"), 1000)));
@@ -1991,6 +1997,43 @@ function App() {
       throw error;
     }) : write;
   }, [pauseBroadcast]);
+
+  const captureAssistantContext = useCallback((workspaceId: string, lines: number) => {
+    const terminal = terminalInstancesRef.current.get(workspaceId)?.terminal;
+    if (!terminal) return null;
+    try {
+      return lastTerminalLines(terminalBufferText(terminal.buffer.active), lines) || null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const assistantRunBlocked = useCallback((workspaceId: string) => {
+    const tab = terminalTabsRef.current.find((item) => item.id === workspaceId);
+    const terminal = terminalInstancesRef.current.get(workspaceId)?.terminal;
+    const buffer = terminal?.buffer.active;
+    return assistantRunBlockedReason({
+      connected: Boolean(tab && terminal && nativeTerminalIdsRef.current.get(workspaceId) && terminalAuditStateRef.current.get(workspaceId) === "connected" && tab.remoteProtocol !== "rdp" && tab.remoteProtocol !== "vnc"),
+      broadcasting: Boolean(broadcastTargetsRef.current?.length),
+      bufferType: buffer?.type === "alternate" ? "alternate" : "normal",
+      cursorLine: buffer?.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) ?? "",
+    });
+  }, []);
+
+  /** Assistant input uses the same queue, lifecycle pin and write command as typing. */
+  const writeAssistantInput = useCallback(async (workspaceId: string, data: string) => {
+    const nativeId = nativeTerminalIdsRef.current.get(workspaceId);
+    if (!nativeId) throw new Error("terminal is not ready; input was not sent");
+    await writeTerminalInput(workspaceId, nativeId, data);
+    terminalInstancesRef.current.get(workspaceId)?.terminal.focus();
+  }, [writeTerminalInput]);
+
+  const saveAssistantSettings = useCallback(async (assistant: AssistantSettings) => {
+    const next = { ...settingsRef.current, assistant };
+    const saved = IS_TAURI ? await invoke<AppSettings>("settings_save", { settings: next }) : next;
+    settingsRef.current = saved;
+    setSettings(saved);
+  }, []);
 
   const recordTerminalInput = useCallback((workspaceId: string, data: string) => {
     const recording = macroRecordingRef.current;
@@ -4828,7 +4871,7 @@ function App() {
                         </div>
                       );
                     })}</div>
-                  <div className="terminal-toolbar-actions">{hasSshSession && !focusMode && !broadcastEnabled && <button type="button" className="sftp-dock-toggle" aria-label="Files beside terminal" aria-pressed={sftpDockOpen} title="Files beside terminal" onClick={toggleSftpDock}><FolderOpen size={14} /> Files</button>}<button type="button" className={`terminal-broadcast-button ${broadcastEnabled ? "active" : ""}`} aria-label="Configure broadcast input" title="Configure broadcast input" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={14} /> {activeBroadcastTargets ? `${activeBroadcastTargets.length} targets` : "Broadcast"}</button><button type="button" className="terminal-new-tab" aria-label="New terminal tab" title="New terminal tab" onClick={() => startNewTerminal()}><Plus size={14} /></button><button type="button" aria-label="Split terminal right" title="Split right" onClick={() => openSplit("right")}><PanelRight size={14} /></button><button type="button" aria-label="Split terminal down" title="Split down" onClick={() => openSplit("down")}><PanelBottom size={14} /></button><button type="button" aria-label={focusMode ? "Exit focus mode" : "Maximize terminal"} aria-pressed={focusMode} title={`${focusMode ? "Restore layout" : "Maximize terminal"} (${formatShortcut("Mod+Shift+Enter")})`} onClick={() => setFocusMode((current) => !current)}>{focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button><MenuButton label="More terminal actions" items={[
+                  <div className="terminal-toolbar-actions">{!focusMode && <button type="button" className="assistant-toggle" aria-label="Assistant" aria-pressed={assistantOpen} title="Assistant beside terminal" onClick={() => setAssistantOpen((open) => !open)}><Bot size={14} /> Assistant</button>}{hasSshSession && !focusMode && !broadcastEnabled && <button type="button" className="sftp-dock-toggle" aria-label="Files beside terminal" aria-pressed={sftpDockOpen} title="Files beside terminal" onClick={toggleSftpDock}><FolderOpen size={14} /> Files</button>}<button type="button" className={`terminal-broadcast-button ${broadcastEnabled ? "active" : ""}`} aria-label="Configure broadcast input" title="Configure broadcast input" onClick={() => { stopBroadcast(); setBroadcastOpen(true); }}><Radio size={14} /> {activeBroadcastTargets ? `${activeBroadcastTargets.length} targets` : "Broadcast"}</button><button type="button" className="terminal-new-tab" aria-label="New terminal tab" title="New terminal tab" onClick={() => startNewTerminal()}><Plus size={14} /></button><button type="button" aria-label="Split terminal right" title="Split right" onClick={() => openSplit("right")}><PanelRight size={14} /></button><button type="button" aria-label="Split terminal down" title="Split down" onClick={() => openSplit("down")}><PanelBottom size={14} /></button><button type="button" aria-label={focusMode ? "Exit focus mode" : "Maximize terminal"} aria-pressed={focusMode} title={`${focusMode ? "Restore layout" : "Maximize terminal"} (${formatShortcut("Mod+Shift+Enter")})`} onClick={() => setFocusMode((current) => !current)}>{focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button><MenuButton label="More terminal actions" items={[
                     { label: "Find in terminal", hint: formatShortcut("Mod+F"), disabled: isDesktopTab, onSelect: () => setTerminalSearchOpen(true) },
                     { label: "Copy selection", disabled: isDesktopTab, onSelect: () => void copyTerminalSelection() },
                     { label: "Clear scrollback", disabled: isDesktopTab, onSelect: clearTerminalScrollback },
@@ -4870,6 +4913,16 @@ function App() {
                     </div>}
                     <div className={`terminal-frame terminal-tabs-frame ${terminalLayout.kind === "split" ? "terminal-frame-has-layout" : "terminal-frame-single"}`}><TerminalLayoutView node={terminalLayout} terminals={terminalTabs} background={terminalTheme.background} broadcastTargets={activeBroadcastTargets} broadcastPaused={broadcastPaused} configuringBroadcast={broadcastOpen} renderPane={renderTerminalPane} onFocus={broadcastEnabled ? setBroadcastFocusId : setActiveTerminalId} onPaneClick={(id) => terminalInstancesRef.current.get(id)?.terminal.focus()} onPaneMenu={(id, x, y) => setTabMenu({ id, x, y, inTerminal: true })} onStartResize={beginSplitResize} onAdjustResize={adjustSplitRatio} onResetResize={resetSplitRatio} /></div>
                     {sftpDockVisible && <SftpDock panelRef={sftpDockRef}>{remoteFiles}</SftpDock>}
+                    {assistantOpen && !focusMode && <AssistantPanel
+                      target={activeTerminal ? { workspaceId: activeTerminal.id, label: activeTerminal.label } : null}
+                      settings={settings.assistant ?? defaultAssistantSettings}
+                      onSaveSettings={saveAssistantSettings}
+                      captureContext={captureAssistantContext}
+                      runBlockedReason={assistantRunBlocked}
+                      onRun={(workspaceId, command) => writeAssistantInput(workspaceId, `${command}\r`)}
+                      onInsert={writeAssistantInput}
+                      onClose={() => setAssistantOpen(false)}
+                    />}
                   </div>
                   <div className="terminal-statusbar"><span><span className="status-square" /> {activeTerminal ? terminalStatus : "no terminal"}</span><span>{!activeTerminal ? null : remoteProtocol ? `${remoteProtocol} transport` : "local process"}</span><span>{settings.appearance.fontSize}px</span><span className="terminal-status-spacer" />{remoteProtocol === "telnet" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectTelnet()}><RefreshCw size={12} /> Reconnect Telnet</button>}{remoteProtocol === "serial" && remoteSessionId && (terminalStatus === "reconnecting" || terminalStatus === "error") && <button type="button" className="terminal-status-action" onClick={() => void reconnectSerial()}><RefreshCw size={12} /> Reconnect serial</button>}<span>v{appVersion}</span></div>
               </section>
@@ -6507,6 +6560,8 @@ function SettingsModal({ settings, terminalAppearance, error, portableVaultStatu
       keyboard,
       ssh: { reconnectEnabled, reconnectAttempts: Number(reconnectAttempts), connectTimeoutMs: Number(connectTimeoutMs) },
       network: { diagnosticTimeoutMs: Number(diagnosticTimeoutMs), scanConcurrency: Number(scanConcurrency) },
+      // The assistant panel owns these settings; keep them when saving this dialog.
+      assistant: settings.assistant ?? defaultAssistantSettings,
     }, appearance);
   };
 

@@ -25,6 +25,12 @@ export function confirmSessionStartup(command: string | undefined, destination: 
   return review;
 }
 let startupReviews = 0;
+
+/** Show the exact assistant-proposed command and its destination before it is typed. */
+export async function confirmAssistantCommand(destination: string, command: string, risk: string | null): Promise<boolean> {
+  const warning = risk ? ` Warning: this command ${risk}.` : "";
+  return await openDialogue(`Type this command into “${destination}” and press Enter?${warning}`, undefined, { reviewText: command, reviewLabel: "Command", title: "Run assistant command", accept: "Run" }) !== null;
+}
 let startupQueue: Promise<unknown> = Promise.resolve();
 
 /** Cancel/closing returns null; create-only is an explicit, distinct choice. */
@@ -33,7 +39,7 @@ export async function chooseOverwrite(message: string): Promise<boolean | null> 
   return choice === null ? null : choice === "yes";
 }
 
-function openDialogue(message: string, initialValue: string | undefined, options: { multiline?: boolean; readOnly?: boolean; createOnly?: boolean; secret?: boolean; signal?: AbortSignal; reviewText?: string; title?: string; accept?: string } = {}): Promise<string | null> {
+function openDialogue(message: string, initialValue: string | undefined, options: { multiline?: boolean; readOnly?: boolean; createOnly?: boolean; secret?: boolean; signal?: AbortSignal; reviewText?: string; reviewLabel?: string; title?: string; accept?: string } = {}): Promise<string | null> {
   if (pending || options.signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
@@ -69,13 +75,13 @@ function openDialogue(message: string, initialValue: string | undefined, options
       label.tabIndex = 0;
     }
     if (options.reviewText !== undefined) {
-      dialog.querySelector("h2")!.textContent = "Review startup command";
+      dialog.querySelector("h2")!.textContent = options.title ?? "Review startup command";
       const review = document.createElement("pre");
       review.className = "text-prompt-review";
       review.textContent = options.reviewText;
       review.tabIndex = 0;
       review.setAttribute("role", "region");
-      review.setAttribute("aria-label", "Startup command");
+      review.setAttribute("aria-label", options.reviewLabel ?? "Startup command");
       label.after(review);
       label.className = "text-prompt-label text-prompt-context";
     }
