@@ -3,6 +3,9 @@ name: Release installers
 on:
   push:
     tags: ['v*']
+    # Fork only: build downloadable installers for the assistant branch.
+    # Installers appear as artifacts on the workflow run; nothing is published.
+    branches: ['feature/ai-assistant']
   workflow_dispatch:
 
 permissions:
