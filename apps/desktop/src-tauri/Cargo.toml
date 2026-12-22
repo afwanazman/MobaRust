@@ -20,6 +20,7 @@ mobarust-remote-desktop = { path = "../../../crates/mobarust-remote-desktop" }
 mobarust-store = { path = "../../../crates/mobarust-store" }
 mobarust-vault = { path = "../../../crates/mobarust-vault" }
 portable-pty = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "system-proxy"] }
 rfd = "0.15.4"
 serde.workspace = true
 serde_json.workspace = true
@@ -44,5 +45,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 russh.workspace = true
 russh-sftp.workspace = true

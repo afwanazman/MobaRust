@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assistant;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_quit;
@@ -11,9 +12,9 @@ mod telnet;
 mod terminal;
 
 use mobarust_core::{
-    AppSettings, AuditEvent, AuditEventKind, AuthMethod, JumpHostRecord, Protocol,
-    RdpGatewayProfile, RemoteDesktopProfile, SerialProfile, SessionId, SessionRecord,
-    TelnetProfile,
+    ASSISTANT_API_KEY_CREDENTIAL, AppSettings, AuditEvent, AuditEventKind, AuthMethod,
+    JumpHostRecord, Protocol, RdpGatewayProfile, RemoteDesktopProfile, SerialProfile, SessionId,
+    SessionRecord, TelnetProfile,
 };
 use mobarust_network::{TcpCheckOptions, check_tcp, resolve_host};
 use mobarust_remote_desktop::HelperCommand;
@@ -244,6 +245,61 @@ struct PortableVaultStatus {
     unlocked: bool,
     exists: bool,
     path: String,
+}
+
+/// Send one assistant turn. Provider settings come from the settings store
+/// and the key from the vault, so the renderer cannot redirect the request or
+/// read the key. The reply is text only; nothing is typed into a terminal.
+#[tauri::command]
+async fn assistant_chat(
+    manager: State<'_, assistant::AssistantManager>,
+    settings: State<'_, Mutex<SettingsStore>>,
+    credentials: State<'_, CredentialResolver>,
+    request: assistant::AssistantChatRequest,
+) -> Result<assistant::AssistantReply, String> {
+    let settings = settings
+        .lock()
+        .map_err(|_| "settings store lock poisoned".to_owned())?
+        .get()
+        .assistant
+        .clone();
+    let key = assistant_api_key(credentials.inner());
+    manager
+        .chat(&settings, key.as_deref().map(|key| key.as_str()), request)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn assistant_api_key(credentials: &CredentialResolver) -> Option<Zeroizing<String>> {
+    let credential_id = CredentialId::new(ASSISTANT_API_KEY_CREDENTIAL).ok()?;
+    credentials
+        .get(&credential_id)
+        .ok()
+        .map(SecretMaterial::into_zeroizing)
+        .filter(|key| !key.trim().is_empty())
+}
+
+#[tauri::command]
+fn assistant_cancel(manager: State<'_, assistant::AssistantManager>, request_id: String) -> bool {
+    manager.cancel(&request_id)
+}
+
+/// Return the masked terminal text the operator will be asked to share.
+#[tauri::command]
+fn assistant_prepare_context(text: String) -> Result<mobarust_core::MaskedText, String> {
+    assistant::prepare_context(&text).map_err(|error| error.to_string())
+}
+
+/// Validate a proposed command and label destructive patterns.
+#[tauri::command]
+fn assistant_review_command(command: String) -> Result<mobarust_core::CommandReview, String> {
+    assistant::review(&command)
+}
+
+/// Report only whether a key is stored; the key itself never leaves Rust.
+#[tauri::command]
+fn assistant_key_status(credentials: State<'_, CredentialResolver>) -> bool {
+    assistant_api_key(credentials.inner()).is_some()
 }
 
 #[derive(Clone)]
@@ -2547,6 +2603,7 @@ fn main() {
         .manage(SerialManager::default())
         .manage(NetworkManager::default())
         .manage(TelnetManager::default())
+        .manage(assistant::AssistantManager::default())
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
@@ -2631,6 +2688,11 @@ fn main() {
             audit_clear,
             vault_put,
             vault_delete,
+            assistant_chat,
+            assistant_cancel,
+            assistant_prepare_context,
+            assistant_review_command,
+            assistant_key_status,
             portable_vault_status,
             portable_vault_create,
             portable_vault_unlock,
