@@ -59,6 +59,21 @@ prompt, and `mobarust-core::check_rules` blocks commands that name a protected
 path with anything other than a read-only program, write into it, or run a
 quoted program. These checks see only what the command names.
 
+## Claude Code provider (added)
+
+A third provider hands each request to the Claude Code CLI already installed
+and signed in on the operator's computer, so replies use their own Claude
+subscription and no key is stored. MobaRust finds `claude` from the configured
+path, PATH or the usual install folders, and runs
+`claude -p --output-format json --tools "" --strict-mcp-config
+--no-session-persistence --disable-slash-commands` in an empty temporary
+folder. The instructions, rules and conversation go in on standard input, never
+on the command line. Older CLIs that reject those flags are retried with
+`--max-turns 1` and every built-in tool denied by name. Replies are capped at
+256 KiB and 240 seconds, and Stop or a cancelled request kills the process.
+The CLI never touches a terminal; agent mode, rules and the destructive-command
+pause work exactly as with the other providers.
+
 ## Consequences
 
 Operators can get help with what is on screen without installing an agent on

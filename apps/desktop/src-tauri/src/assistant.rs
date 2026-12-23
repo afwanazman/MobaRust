@@ -118,6 +118,14 @@ pub struct AssistantReply {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AssistantError {
+    #[error(
+        "Claude Code was not found. Install it, run `claude` once in a terminal to sign in, or set its full path in the assistant settings"
+    )]
+    ClaudeCodeMissing,
+    #[error("Claude Code could not start: {0}")]
+    ClaudeCodeStart(String),
+    #[error("Claude Code returned an error: {0}")]
+    ClaudeCode(String),
     #[error("add an API key in the assistant settings first")]
     MissingKey,
     #[error("the assistant request is invalid: {0}")]
@@ -210,7 +218,7 @@ impl AssistantManager {
         }
         let cancel = self.register(&request.request_id)?;
         let result = tokio::select! {
-            result = send(client()?, settings, api_key, &system, &messages) => result,
+            result = dispatch(settings, api_key, &system, &messages) => result,
             _ = cancel => Err(AssistantError::Cancelled),
         };
         self.finish(&request.request_id);
@@ -218,10 +226,24 @@ impl AssistantManager {
     }
 }
 
-/// Local servers such as Ollama usually run without a key.
+/// Local servers such as Ollama usually run without a key, and Claude Code
+/// uses the subscription it is signed in with.
 pub fn key_optional(settings: &AssistantSettings) -> bool {
-    settings.provider == AssistantProvider::OpenAiCompatible
-        && settings.effective_base_url().starts_with("http://")
+    settings.provider == AssistantProvider::ClaudeCode
+        || settings.provider == AssistantProvider::OpenAiCompatible
+            && settings.effective_base_url().starts_with("http://")
+}
+
+async fn dispatch(
+    settings: &AssistantSettings,
+    api_key: Option<&str>,
+    system: &str,
+    messages: &[Message],
+) -> Result<AssistantReply, AssistantError> {
+    match settings.provider {
+        AssistantProvider::ClaudeCode => claude_code::send(settings, system, messages).await,
+        _ => send(client()?, settings, api_key, system, messages).await,
+    }
 }
 
 /// Mask raw terminal text for the operator's preview. The same masking runs
@@ -393,7 +415,7 @@ fn request_body(
                 "messages": turns,
             }),
         ),
-        AssistantProvider::OpenAiCompatible => {
+        AssistantProvider::OpenAiCompatible | AssistantProvider::ClaudeCode => {
             let mut all = vec![json!({ "role": "system", "content": system })];
             all.extend(turns);
             (
@@ -428,7 +450,7 @@ async fn send(
         (AssistantProvider::OpenAiCompatible, Some(key)) => {
             request = request.bearer_auth(key);
         }
-        (AssistantProvider::OpenAiCompatible, None) => {}
+        (AssistantProvider::OpenAiCompatible | AssistantProvider::ClaudeCode, _) => {}
     }
     let mut response = request.send().await.map_err(map_transport_error)?;
     let status = response.status();
@@ -463,7 +485,8 @@ async fn send(
                     .join("\n")
             })
             .unwrap_or_default(),
-        AssistantProvider::OpenAiCompatible => parsed["choices"][0]["message"]["content"]
+        AssistantProvider::OpenAiCompatible | AssistantProvider::ClaudeCode => parsed["choices"][0]
+            ["message"]["content"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
@@ -505,6 +528,461 @@ fn provider_error_message(body: Option<&Value>) -> String {
         .filter(|ch| !ch.is_control())
         .take(300)
         .collect()
+}
+
+/// Hand prompts to the Claude Code CLI the operator already has, so replies
+/// use their own Claude subscription instead of an API key. Claude Code runs
+/// with every tool turned off, in an empty working folder, and only returns
+/// text; MobaRust stays the only thing that types into a terminal.
+pub mod claude_code {
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use mobarust_core::AssistantSettings;
+    use serde::Serialize;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command;
+
+    use super::{AssistantError, AssistantReply, MAX_ASSISTANT_REPLY_BYTES, Message};
+
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(240);
+    const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_STDERR_BYTES: u64 = 16 * 1024;
+    /// Tools denied when the CLI is too old to know `--tools ""`.
+    const DENIED_TOOLS: &str = "Bash,BashOutput,KillShell,Edit,MultiEdit,Write,NotebookEdit,Read,Glob,Grep,LS,WebFetch,WebSearch,Task,TodoWrite,PowerShell,Skill,SlashCommand";
+
+    #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ClaudeCodeStatus {
+        pub found: bool,
+        pub path: Option<String>,
+        pub version: Option<String>,
+        pub message: String,
+    }
+
+    /// The configured path, or the first `claude` on PATH or in the usual
+    /// install folders.
+    pub fn locate(settings: &AssistantSettings) -> Option<PathBuf> {
+        if !settings.cli_path.is_empty() {
+            let path = PathBuf::from(&settings.cli_path);
+            return path.is_file().then_some(path);
+        }
+        let names: &[&str] = if cfg!(windows) {
+            &["claude.exe", "claude.cmd", "claude.bat"]
+        } else {
+            &["claude"]
+        };
+        let mut folders: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        if let Some(home) =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+        {
+            folders.push(home.join(".local").join("bin"));
+            folders.push(home.join(".claude").join("local"));
+            folders.push(home.join(".npm-global").join("bin"));
+        }
+        if cfg!(windows) {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                folders.push(PathBuf::from(appdata).join("npm"));
+            }
+        } else {
+            folders.push(PathBuf::from("/opt/homebrew/bin"));
+            folders.push(PathBuf::from("/usr/local/bin"));
+        }
+        folders
+            .iter()
+            .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+            .find(|candidate| candidate.is_file())
+    }
+
+    fn command(path: &Path) -> Command {
+        let mut command = Command::new(path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // Keep a console window from flashing up for each request.
+            command.creation_flags(0x0800_0000);
+        }
+        command
+    }
+
+    fn working_folder() -> PathBuf {
+        let folder = std::env::temp_dir().join("mobarust-assistant");
+        let _ = std::fs::create_dir_all(&folder);
+        folder
+    }
+
+    pub async fn status(settings: &AssistantSettings) -> ClaudeCodeStatus {
+        let Some(path) = locate(settings) else {
+            return ClaudeCodeStatus {
+                found: false,
+                path: None,
+                version: None,
+                message: AssistantError::ClaudeCodeMissing.to_string(),
+            };
+        };
+        let display = path.display().to_string();
+        let mut child = match command(&path)
+            .arg("--version")
+            .current_dir(working_folder())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                return ClaudeCodeStatus {
+                    found: false,
+                    path: Some(display),
+                    version: None,
+                    message: AssistantError::ClaudeCodeStart(error.kind().to_string()).to_string(),
+                };
+            }
+        };
+        drop(child.stdin.take());
+        match tokio::time::timeout(VERSION_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                let version: String = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(80)
+                    .collect();
+                ClaudeCodeStatus {
+                    found: true,
+                    path: Some(display),
+                    message: format!("Found Claude Code {version}"),
+                    version: Some(version),
+                }
+            }
+            _ => ClaudeCodeStatus {
+                found: false,
+                path: Some(display),
+                version: None,
+                message: "Claude Code was found but did not report its version".into(),
+            },
+        }
+    }
+
+    /// One prompt holding the instructions and the conversation, since each
+    /// CLI call starts fresh.
+    pub(super) fn prompt(system: &str, messages: &[Message]) -> String {
+        let mut prompt = String::new();
+        prompt.push_str("<instructions>\n");
+        prompt.push_str(system);
+        prompt.push_str("\nYou have no tools in this session. Answer with text only.\n</instructions>\n\n<conversation>\n");
+        for message in messages {
+            let role = if message.role == "user" {
+                "operator"
+            } else {
+                "assistant"
+            };
+            prompt.push_str(&format!("<turn role=\"{role}\">\n"));
+            prompt.push_str(&message.content.replace("</turn", "<\\/turn"));
+            prompt.push_str("\n</turn>\n");
+        }
+        prompt.push_str("</conversation>\n\nWrite the assistant's next reply to the operator's last turn, following the instructions.");
+        prompt
+    }
+
+    fn arguments(settings: &AssistantSettings, legacy: bool) -> Vec<String> {
+        let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "json".into()];
+        if legacy {
+            args.extend([
+                "--max-turns".into(),
+                "1".into(),
+                "--disallowedTools".into(),
+                DENIED_TOOLS.into(),
+            ]);
+        } else {
+            args.extend([
+                "--tools".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+                "--no-session-persistence".into(),
+                "--disable-slash-commands".into(),
+            ]);
+        }
+        let model = settings.model.trim();
+        if !model.is_empty() {
+            args.extend(["--model".into(), model.to_owned()]);
+        }
+        args
+    }
+
+    pub(super) async fn send(
+        settings: &AssistantSettings,
+        system: &str,
+        messages: &[Message],
+    ) -> Result<AssistantReply, AssistantError> {
+        let path = locate(settings).ok_or(AssistantError::ClaudeCodeMissing)?;
+        let prompt = prompt(system, messages);
+        match run(&path, &arguments(settings, false), &prompt).await {
+            // Older CLIs reject the newer flags; deny the tools by name instead.
+            Err(AssistantError::ClaudeCodeStart(detail)) if detail.contains("unknown option") => {
+                run(&path, &arguments(settings, true), &prompt).await
+            }
+            result => result,
+        }
+    }
+
+    async fn run(
+        path: &Path,
+        args: &[String],
+        prompt: &str,
+    ) -> Result<AssistantReply, AssistantError> {
+        let mut child = command(path)
+            .args(args)
+            .current_dir(working_folder())
+            .spawn()
+            .map_err(|error| AssistantError::ClaudeCodeStart(error.kind().to_string()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AssistantError::ClaudeCodeStart("no input pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AssistantError::ClaudeCodeStart("no output pipe".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AssistantError::ClaudeCodeStart("no error pipe".into()))?;
+        let input = prompt.to_owned();
+        let work = async move {
+            let write = async move {
+                let result = stdin.write_all(input.as_bytes()).await;
+                drop(stdin);
+                result
+            };
+            let read_out = async move {
+                let mut bytes = Vec::new();
+                stdout
+                    .take(MAX_ASSISTANT_REPLY_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map(|_| bytes)
+            };
+            let read_err = async move {
+                let mut bytes = Vec::new();
+                stderr
+                    .take(MAX_STDERR_BYTES)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map(|_| bytes)
+            };
+            let (written, out, err) = tokio::join!(write, read_out, read_err);
+            let status = child.wait().await;
+            (written, out, err, status)
+        };
+        let (_written, out, err, status) = tokio::time::timeout(REPLY_TIMEOUT, work)
+            .await
+            .map_err(|_| AssistantError::Timeout)?;
+        let out = out.map_err(|_| AssistantError::MalformedReply)?;
+        if out.len() > MAX_ASSISTANT_REPLY_BYTES {
+            return Err(AssistantError::ReplyTooLarge);
+        }
+        let err = String::from_utf8_lossy(&err.unwrap_or_default()).into_owned();
+        let Some(parsed) = serde_json::from_slice::<Value>(&out).ok() else {
+            let status_ok = status
+                .as_ref()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            let detail = short(if err.trim().is_empty() {
+                String::from_utf8_lossy(&out).into_owned()
+            } else {
+                err
+            });
+            return Err(if status_ok {
+                AssistantError::MalformedReply
+            } else {
+                AssistantError::ClaudeCodeStart(detail)
+            });
+        };
+        let text = parsed["result"].as_str().unwrap_or_default();
+        if parsed["is_error"].as_bool().unwrap_or(false) || text.trim().is_empty() {
+            let detail = if text.trim().is_empty() {
+                "no reply text".to_owned()
+            } else {
+                short(text.to_owned())
+            };
+            return Err(AssistantError::ClaudeCode(detail));
+        }
+        let model = parsed["modelUsage"]
+            .as_object()
+            .and_then(|usage| usage.keys().next().cloned())
+            .unwrap_or_else(|| "Claude Code".to_owned())
+            .chars()
+            .take(120)
+            .collect();
+        Ok(AssistantReply {
+            text: text.to_owned(),
+            model,
+        })
+    }
+
+    fn short(text: String) -> String {
+        let cleaned: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        cleaned.trim().chars().take(300).collect()
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::super::{
+            AssistantChatRequest, AssistantManager, AssistantMode, AssistantRole, AssistantTurn,
+        };
+        use super::*;
+        use mobarust_core::AssistantProvider;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake_cli(dir: &Path, body: &str) -> String {
+            let path = dir.join("claude");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        }
+
+        fn settings(cli_path: String) -> AssistantSettings {
+            AssistantSettings {
+                provider: AssistantProvider::ClaudeCode,
+                cli_path,
+                ..AssistantSettings::default()
+            }
+        }
+
+        fn request(id: &str) -> AssistantChatRequest {
+            AssistantChatRequest {
+                request_id: id.into(),
+                mode: AssistantMode::Agent,
+                rules: vec!["do not touch /root".into()],
+                turns: vec![AssistantTurn {
+                    role: AssistantRole::User,
+                    content: "install nginx".into(),
+                    context: None,
+                    context_label: None,
+                    attachment: None,
+                    attachment_name: None,
+                }],
+            }
+        }
+
+        #[tokio::test]
+        async fn replies_come_from_the_cli_with_tools_off_and_no_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args");
+            let input = dir.path().join("stdin");
+            let cli = fake_cli(
+                dir.path(),
+                &format!(
+                    "printf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"Check the OS.\\n```run\\ncat /etc/os-release\\n```\",\"modelUsage\":{{\"claude-test\":{{}}}}}}'",
+                    log.display(),
+                    input.display()
+                ),
+            );
+            let reply = AssistantManager::default()
+                .chat(&settings(cli), None, request("cc1"))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.text,
+                "Check the OS.\n```run\ncat /etc/os-release\n```"
+            );
+            assert_eq!(reply.model, "claude-test");
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                args,
+                "-p\n--output-format\njson\n--tools\n\n--strict-mcp-config\n--no-session-persistence\n--disable-slash-commands\n"
+            );
+            let stdin = std::fs::read_to_string(&input).unwrap();
+            assert!(stdin.contains("fenced code block marked run"));
+            assert!(stdin.contains("- do not touch /root"));
+            assert!(stdin.contains("<turn role=\"operator\">\ninstall nginx\n</turn>"));
+        }
+
+        #[tokio::test]
+        async fn older_cli_falls_back_to_denying_tools_by_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("args");
+            let cli = fake_cli(
+                dir.path(),
+                &format!(
+                    "case \"$*\" in *--tools*) echo \"error: unknown option '--tools'\" >&2; exit 1;; esac\nprintf '%s\\n' \"$@\" > '{}'\ncat > /dev/null\nprintf '%s' '{{\"is_error\":false,\"result\":\"ok\"}}'",
+                    log.display()
+                ),
+            );
+            let reply = AssistantManager::default()
+                .chat(&settings(cli), None, request("cc2"))
+                .await
+                .unwrap();
+            assert_eq!(reply.text, "ok");
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert!(args.contains("--disallowedTools\nBash,"));
+            assert!(args.contains("--max-turns\n1\n"));
+        }
+
+        #[tokio::test]
+        async fn sign_in_errors_and_missing_cli_are_clear() {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = fake_cli(
+                dir.path(),
+                "cat > /dev/null\nprintf '%s' '{\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}'\nexit 1",
+            );
+            let error = AssistantManager::default()
+                .chat(&settings(cli), None, request("cc3"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                AssistantError::ClaudeCode("Invalid API key · Please run /login".into())
+            );
+
+            let missing = settings(dir.path().join("nope").display().to_string());
+            let error = AssistantManager::default()
+                .chat(&missing, None, request("cc4"))
+                .await
+                .unwrap_err();
+            assert_eq!(error, AssistantError::ClaudeCodeMissing);
+            assert!(!status(&missing).await.found);
+        }
+
+        #[tokio::test]
+        async fn status_reports_the_version_and_cancel_stops_the_cli() {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = fake_cli(
+                dir.path(),
+                "if [ \"$1\" = --version ]; then echo '9.9.9 (Claude Code)'; exit 0; fi\nsleep 30",
+            );
+            let found = status(&settings(cli.clone())).await;
+            assert!(found.found);
+            assert_eq!(found.version.as_deref(), Some("9.9.9 (Claude Code)"));
+
+            let manager = std::sync::Arc::new(AssistantManager::default());
+            let task = {
+                let manager = manager.clone();
+                let settings = settings(cli);
+                tokio::spawn(async move { manager.chat(&settings, None, request("cc5")).await })
+            };
+            for _ in 0..50 {
+                if manager.cancel("cc5") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.unwrap_err(), AssistantError::Cancelled);
+        }
+    }
 }
 
 #[cfg(test)]

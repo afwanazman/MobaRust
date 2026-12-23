@@ -38,6 +38,13 @@ type MaskedText = { text: string; masked: number; truncated: boolean };
 type CommandReview = { command: string; risk: string | null; blocked: string | null };
 type RuleChecks = { protectedPaths: string[]; blockedPrograms: string[] };
 type AssistantReply = { text: string; model: string };
+type ClaudeCodeStatus = { found: boolean; path: string | null; version: string | null; message: string };
+
+const providerLabels: Record<AssistantProvider, string> = {
+  anthropic: "Claude API",
+  openAiCompatible: "OpenAI-compatible",
+  claudeCode: "Claude Code",
+};
 
 type RunStatus = "checking" | "running" | "done" | "failed" | "blocked" | "declined" | "paused" | "timeout" | "stopped";
 type RunState = { command: string; status: RunStatus; exitCode?: number | null; note?: string };
@@ -140,7 +147,7 @@ export function AssistantPanel({
     setPreviewOpen(false);
   }, [targetId]);
 
-  const keyOptional = settings.provider === "openAiCompatible" && settings.baseUrl.startsWith("http://");
+  const keyOptional = settings.provider === "claudeCode" || (settings.provider === "openAiCompatible" && settings.baseUrl.startsWith("http://"));
   const needsSetup = keyStored === false && !keyOptional;
 
   const setMode = async (next: AssistantMode) => {
@@ -536,7 +543,7 @@ export function AssistantPanel({
         <small>{mode === "agent" ? `Runs commands until done · max ${settings.agentMaxSteps}` : settings.allowRun ? "Proposes commands; Run asks first" : "Proposes commands to copy or insert"}</small>
       </div>
 
-      {panel === "settings" && <AssistantSettingsForm settings={settings} keyStored={keyStored} onKeyChanged={setKeyStored} onSave={async (next) => { await onSaveSettings(next); setPanel(null); }} />}
+      {panel === "settings" && <AssistantSettingsForm settings={settings} keyStored={keyStored} onKeyChanged={setKeyStored} onSave={async (next, close) => { await onSaveSettings(next); if (close) setPanel(null); }} />}
 
       {panel === "rules" && <div className="assistant-drawer" role="region" aria-label="Rules">
         <p>Rules apply to this tab until you clear the conversation. Each one is sent to the AI, and paths or quoted programs it names are also blocked before any command runs. You can also type a rule in the chat, such as “please do not touch anything in the root folder”.</p>
@@ -557,7 +564,7 @@ export function AssistantPanel({
       </div>}
 
       <div className="assistant-messages" ref={listRef} aria-live="polite">
-        {needsSetup && <div className="assistant-note"><KeyRound size={14} /><span>Add your API key in settings to start. It is kept in your system keychain and never shown again.</span></div>}
+        {needsSetup && <div className="assistant-note"><KeyRound size={14} /><span>Add your API key in settings to start, or choose Claude Code to use your Claude subscription instead. A key is kept in your system keychain and never shown again.</span></div>}
         {!needsSetup && conversation.turns.length === 0 && <div className="assistant-note"><span>{mode === "agent"
           ? "Give a goal, such as “install nginx and serve this folder” or “fix the failed checks in this CSV”. The assistant explores first, then runs one command at a time and reads each result."
           : "Ask about what is on screen. Proposed commands appear as cards you can copy or insert."}</span></div>}
@@ -584,7 +591,7 @@ export function AssistantPanel({
         </div>}
         <textarea value={draft} rows={3} maxLength={MAX_MESSAGE_CHARACTERS} placeholder={!target ? "Select a terminal tab first" : mode === "agent" ? "Give the assistant a goal…" : "Ask about this terminal…"} disabled={!target} onChange={(event) => setDraft(event.target.value)} onKeyDown={onDraftKeyDown} aria-label="Message to the assistant" />
         <div className="assistant-compose-footer">
-          <small>{settings.provider === "anthropic" ? "Claude" : "OpenAI-compatible"} · Enter to send</small>
+          <small>{providerLabels[settings.provider]} · Enter to send</small>
           {busy
             ? <button type="button" className="assistant-stop" onClick={stop}><Square size={12} /> Stop</button>
             : <button type="submit" className="primary-button" disabled={!target || !draft.trim() || needsSetup}>{mode === "agent" ? <Play size={13} /> : <Send size={13} />} {mode === "agent" ? "Start" : "Send"}</button>}
@@ -700,12 +707,32 @@ function AssistantSettingsForm({ settings, keyStored, onKeyChanged, onSave }: {
   settings: AssistantSettings;
   keyStored: boolean | null;
   onKeyChanged: (stored: boolean) => void;
-  onSave: (next: AssistantSettings) => Promise<void>;
+  onSave: (next: AssistantSettings, close: boolean) => Promise<void>;
 }) {
   const [draft, setDraft] = useState(settings);
   const [apiKey, setApiKey] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [cliStatus, setCliStatus] = useState<ClaudeCodeStatus | null>(null);
+  const [checking, setChecking] = useState(false);
+  const claudeCode = draft.provider === "claudeCode";
+
+  const checkClaudeCode = async (next: AssistantSettings) => {
+    setChecking(true);
+    try {
+      // The status reads saved settings, so save a changed path first.
+      if (next.cliPath.trim() !== settings.cliPath || next.provider !== settings.provider) await onSave({ ...next, cliPath: next.cliPath.trim() }, false);
+      setCliStatus(await invoke<ClaudeCodeStatus>("assistant_claude_code_status"));
+    } catch (reason) {
+      setCliStatus({ found: false, path: null, version: null, message: String(reason) });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (settings.provider === "claudeCode") void invoke<ClaudeCodeStatus>("assistant_claude_code_status").then(setCliStatus).catch(() => undefined);
+  }, [settings.provider]);
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
@@ -717,7 +744,7 @@ function AssistantSettingsForm({ settings, keyStored, onKeyChanged, onSave }: {
         setApiKey("");
         onKeyChanged(true);
       }
-      await onSave({ ...draft, baseUrl: draft.baseUrl.trim(), model: draft.model.trim() });
+      await onSave({ ...draft, baseUrl: draft.baseUrl.trim(), model: draft.model.trim(), cliPath: draft.cliPath.trim() }, true);
     } catch (reason) {
       setStatus(String(reason));
     } finally {
@@ -741,17 +768,29 @@ function AssistantSettingsForm({ settings, keyStored, onKeyChanged, onSave }: {
       <select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as AssistantProvider })}>
         <option value="anthropic">Claude (Anthropic API)</option>
         <option value="openAiCompatible">OpenAI-compatible (OpenAI, Ollama, LM Studio)</option>
+        <option value="claudeCode">Claude Code (your Claude subscription, no API key)</option>
       </select>
     </label>
     <label>Model
-      <input value={draft.model} placeholder={draft.provider === "anthropic" ? "claude-sonnet-4-5" : "gpt-4o-mini or llama3.1"} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />
+      <input value={draft.model} placeholder={draft.provider === "anthropic" ? "claude-sonnet-4-5" : claudeCode ? "Leave empty for Claude Code's default, or e.g. sonnet" : "gpt-4o-mini or llama3.1"} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />
     </label>
-    <label>API address
-      <input value={draft.baseUrl} placeholder={draft.provider === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1 or http://localhost:11434/v1"} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} />
-    </label>
-    <label>API key {keyStored ? <em>stored</em> : null}
-      <input type="password" autoComplete="off" value={apiKey} placeholder={keyStored ? "Leave empty to keep the stored key" : "Paste your API key"} onChange={(event) => setApiKey(event.target.value)} />
-    </label>
+    {claudeCode ? <>
+      <label>Claude Code path
+        <input value={draft.cliPath} placeholder="Leave empty to find claude automatically" onChange={(event) => setDraft({ ...draft, cliPath: event.target.value })} />
+      </label>
+      <div className={`assistant-cli-status ${cliStatus?.found ? "assistant-cli-found" : cliStatus ? "assistant-cli-missing" : ""}`}>
+        <span>{checking ? "Checking…" : cliStatus ? cliStatus.message : "Not checked yet."}{cliStatus?.path && !checking ? ` (${cliStatus.path})` : ""}</span>
+        <button type="button" className="assistant-small-button" disabled={checking} onClick={() => void checkClaudeCode(draft)}>Check</button>
+      </div>
+      <p className="assistant-settings-note">MobaRust runs the claude command on this computer with all of its tools turned off and passes it the conversation. Replies use the Claude account that Claude Code is signed in to and count toward that plan's usage. To sign in, run claude once in a terminal.</p>
+    </> : <>
+      <label>API address
+        <input value={draft.baseUrl} placeholder={draft.provider === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1 or http://localhost:11434/v1"} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} />
+      </label>
+      <label>API key {keyStored ? <em>stored</em> : null}
+        <input type="password" autoComplete="off" value={apiKey} placeholder={keyStored ? "Leave empty to keep the stored key" : "Paste your API key"} onChange={(event) => setApiKey(event.target.value)} />
+      </label>
+    </>}
     <div className="assistant-settings-row">
       <label>Lines to share
         <input type="number" min={10} max={2000} value={draft.contextLines} onChange={(event) => setDraft({ ...draft, contextLines: Number(event.target.value) })} />
@@ -765,7 +804,7 @@ function AssistantSettingsForm({ settings, keyStored, onKeyChanged, onSave }: {
     </div>
     <label className="assistant-checkbox"><input type="checkbox" checked={draft.pauseOnRisky} onChange={(event) => setDraft({ ...draft, pauseOnRisky: event.target.checked })} /> In agent mode, ask before commands that delete, wipe, restart or change permissions</label>
     <label className="assistant-checkbox"><input type="checkbox" checked={draft.allowRun} onChange={(event) => setDraft({ ...draft, allowRun: event.target.checked })} /> In suggest mode, show a Run button (one confirmation each)</label>
-    <p className="assistant-settings-note">Shared terminal text and attached files go to the provider above after likely secrets are masked. Masking is best effort.</p>
+    <p className="assistant-settings-note">Shared terminal text and attached files go to {claudeCode ? "Claude through Claude Code" : "the provider above"} after likely secrets are masked. Masking is best effort.</p>
     {status && <p className="assistant-settings-status">{status}</p>}
     <div className="assistant-settings-actions">
       {keyStored && <button type="button" className="outline-button" onClick={() => void removeKey()}>Remove key</button>}

@@ -42,6 +42,9 @@ pub enum AssistantProvider {
     /// Any OpenAI-compatible chat completions API, including local servers
     /// such as Ollama and LM Studio.
     OpenAiCompatible,
+    /// The Claude Code CLI installed on this computer, signed in with the
+    /// operator's own Claude subscription. No API key is stored.
+    ClaudeCode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +72,10 @@ pub struct AssistantSettings {
     /// Ask before an agent runs a command with a destructive label.
     #[serde(default = "default_true")]
     pub pause_on_risky: bool,
+    /// Full path to the Claude Code CLI. Empty means search PATH and the
+    /// usual install folders.
+    #[serde(default)]
+    pub cli_path: String,
 }
 
 impl Default for AssistantSettings {
@@ -82,6 +89,7 @@ impl Default for AssistantSettings {
             agent_max_steps: default_agent_max_steps(),
             command_timeout_seconds: default_command_timeout_seconds(),
             pause_on_risky: true,
+            cli_path: String::new(),
         }
     }
 }
@@ -114,6 +122,10 @@ pub enum AssistantSettingsError {
     InvalidAgentSteps,
     #[error("command timeout must be between 10 and 3600 seconds")]
     InvalidCommandTimeout,
+    #[error("the Claude Code path must be a full path of at most 512 characters")]
+    InvalidCliPath,
+    #[error("a Claude Code model name may use only letters, digits, '.', '-', '_' and brackets")]
+    InvalidCliModel,
 }
 
 impl AssistantSettings {
@@ -133,6 +145,15 @@ impl AssistantSettings {
         if !(10..=3600).contains(&self.command_timeout_seconds) {
             return Err(AssistantSettingsError::InvalidCommandTimeout);
         }
+        if !self.cli_path.is_empty() && !cli_path_allowed(&self.cli_path) {
+            return Err(AssistantSettingsError::InvalidCliPath);
+        }
+        if self.provider == AssistantProvider::ClaudeCode
+            && !self.model.trim().is_empty()
+            && !cli_model_allowed(self.model.trim())
+        {
+            return Err(AssistantSettingsError::InvalidCliModel);
+        }
         Ok(())
     }
 
@@ -144,6 +165,7 @@ impl AssistantSettings {
         match self.provider {
             AssistantProvider::Anthropic => "https://api.anthropic.com/v1",
             AssistantProvider::OpenAiCompatible => "https://api.openai.com/v1",
+            AssistantProvider::ClaudeCode => "",
         }
     }
 
@@ -155,8 +177,28 @@ impl AssistantSettings {
         match self.provider {
             AssistantProvider::Anthropic => "claude-sonnet-4-5",
             AssistantProvider::OpenAiCompatible => "gpt-4o-mini",
+            // Claude Code picks its own default model for the subscription.
+            AssistantProvider::ClaudeCode => "",
         }
     }
+}
+
+/// A Claude Code path is an absolute path with no control characters.
+pub fn cli_path_allowed(path: &str) -> bool {
+    let absolute = path.starts_with('/')
+        || path.as_bytes().get(1..3) == Some(b":\\")
+        || path.as_bytes().get(1..3) == Some(b":/")
+        || path.starts_with("\\\\");
+    absolute && path.len() <= 512 && !path.chars().any(char::is_control)
+}
+
+/// Model names are passed to the CLI as one argument, so keep them plain.
+pub fn cli_model_allowed(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && model.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']')
+        })
 }
 
 /// Plain HTTP is accepted only for loopback, so terminal text never crosses a
@@ -1172,5 +1214,37 @@ mod tests {
             Err(AssistantSettingsError::InvalidCommandTimeout)
         );
         assert!(AssistantSettings::default().pause_on_risky);
+    }
+
+    #[test]
+    fn claude_code_settings_validate_path_and_model() {
+        let settings = AssistantSettings {
+            provider: AssistantProvider::ClaudeCode,
+            ..AssistantSettings::default()
+        };
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_model(), "");
+        assert!(cli_path_allowed("C:\\Users\\me\\.local\\bin\\claude.exe"));
+        assert!(cli_path_allowed("/opt/homebrew/bin/claude"));
+        assert!(!cli_path_allowed("claude"));
+        assert!(!cli_path_allowed("/bin/claude\n"));
+        let bad = AssistantSettings {
+            cli_path: "relative/claude".into(),
+            ..settings.clone()
+        };
+        assert_eq!(bad.validate(), Err(AssistantSettingsError::InvalidCliPath));
+        let bad = AssistantSettings {
+            model: "opus; rm -rf".into(),
+            ..settings.clone()
+        };
+        assert_eq!(bad.validate(), Err(AssistantSettingsError::InvalidCliModel));
+        let good = AssistantSettings {
+            model: "claude-opus-4-1[1m]".into(),
+            ..settings
+        };
+        assert!(good.validate().is_ok());
+        let parsed: AssistantSettings =
+            serde_json::from_str(r#"{"provider":"claudeCode"}"#).unwrap();
+        assert_eq!(parsed.provider, AssistantProvider::ClaudeCode);
     }
 }

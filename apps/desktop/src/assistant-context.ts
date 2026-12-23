@@ -4,7 +4,7 @@
  * command into a tab would be unsafe. Nothing here sends input or calls IPC.
  */
 
-export type AssistantProvider = "anthropic" | "openAiCompatible";
+export type AssistantProvider = "anthropic" | "openAiCompatible" | "claudeCode";
 
 export type AssistantSettings = {
   provider: AssistantProvider;
@@ -15,6 +15,7 @@ export type AssistantSettings = {
   agentMaxSteps: number;
   commandTimeoutSeconds: number;
   pauseOnRisky: boolean;
+  cliPath: string;
 };
 
 export const defaultAssistantSettings: AssistantSettings = {
@@ -26,6 +27,7 @@ export const defaultAssistantSettings: AssistantSettings = {
   agentMaxSteps: 25,
   commandTimeoutSeconds: 300,
   pauseOnRisky: true,
+  cliPath: "",
 };
 
 export const MAX_ASSISTANT_COMMANDS_PER_REPLY = 20;

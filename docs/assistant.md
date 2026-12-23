@@ -8,6 +8,13 @@ installed on your servers.
 
 1. Click **Assistant** in the terminal toolbar.
 2. Open the settings (gear icon) and choose a provider:
+   - **Claude Code (your Claude subscription):** uses the `claude` command
+     already installed on this computer, signed in with your own Claude
+     account, so no API key is needed. Sign in once by running `claude` in a
+     terminal. Press **Check** to confirm MobaRust can find it; if it is not on
+     PATH, enter its full path. MobaRust runs it with all of its tools turned
+     off, in an empty temporary folder, and only reads its text reply.
+     Replies count toward your plan's usage.
    - **Claude (Anthropic API):** paste an Anthropic API key.
    - **OpenAI-compatible:** paste an OpenAI key, or set the API address to a
      local server such as `http://localhost:11434/v1` (Ollama) and leave the

@@ -308,6 +308,20 @@ fn assistant_rule_checks(rule: String) -> Result<mobarust_core::RuleChecks, Stri
     Ok(mobarust_core::rule_checks(&rule))
 }
 
+/// Whether the Claude Code CLI can be found and which version it is.
+#[tauri::command]
+async fn assistant_claude_code_status(
+    settings: State<'_, Mutex<SettingsStore>>,
+) -> Result<assistant::claude_code::ClaudeCodeStatus, String> {
+    let settings = settings
+        .lock()
+        .map_err(|_| "settings store lock poisoned".to_owned())?
+        .get()
+        .assistant
+        .clone();
+    Ok(assistant::claude_code::status(&settings).await)
+}
+
 /// Report only whether a key is stored; the key itself never leaves Rust.
 #[tauri::command]
 fn assistant_key_status(credentials: State<'_, CredentialResolver>) -> bool {
@@ -2706,6 +2720,7 @@ fn main() {
             assistant_review_command,
             assistant_rule_checks,
             assistant_key_status,
+            assistant_claude_code_status,
             portable_vault_status,
             portable_vault_create,
             portable_vault_unlock,

@@ -868,4 +868,8 @@ label small { font-size: 11px; }
 .assistant-settings-status { color: var(--coral); }
 .assistant-settings-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .assistant-settings-actions button { border-radius: 6px; }
+.assistant-cli-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.assistant-cli-status span { min-width: 0; overflow-wrap: anywhere; }
+.assistant-cli-found { border-color: color-mix(in srgb, var(--mint) 45%, transparent); color: var(--mint); }
+.assistant-cli-missing { border-color: color-mix(in srgb, var(--coral) 45%, transparent); color: var(--coral); }
 @media (max-width: 900px) { .assistant-panel { flex-basis: 100%; min-width: 0; } }
